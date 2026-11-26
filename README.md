@@ -1,0 +1,58 @@
+# TOOLKIT
+
+**Modern Windows PC Monitoring & Management Tool**
+
+TOOLKIT is a desktop application built with Python and PySide6, designed to provide a clean and convenient way to monitor and manage your Windows PC.
+
+## Features
+
+- **Dashboard** – Live CPU and RAM usage, network traffic, disk usage and system uptime.
+- **Performance** – Detailed CPU, memory and NVIDIA GPU monitoring.
+- **Hardware** – System, processor and memory information.
+- **Storage** – Disk and partition usage overview.
+- **Process Manager** – View running processes, monitor RAM usage and terminate selected processes.
+- **Windows Tools** – Quick access to Task Manager, Device Manager, Disk Management and other system utilities.
+- **Logs** – Application activity and error logging.
+- **Dark UI** – Modern dark interface built with PySide6.
+
+## Requirements
+
+- Windows 10 or Windows 11
+- Python 3.10 or newer
+- NVIDIA drivers for supported GPU monitoring
+
+## Installation
+
+Clone the repository:
+
+```bash
+git clone https://github.com/assassiny77-hub/TOOLKIT.git
+cd TOOLKIT
+```
+
+Install dependencies:
+
+```bash
+pip install -r requirements.txt
+```
+
+Run the application:
+
+```bash
+python app_qt.py
+```
+
+## Technology
+
+- Python
+- PySide6
+- psutil
+- NVIDIA nvidia-smi
+
+## Project Status
+
+TOOLKIT is an actively developed personal open-source project. New features, improvements and bug fixes are planned.
+
+## License
+
+This project is licensed under the MIT License.
