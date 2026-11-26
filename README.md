@@ -26,7 +26,7 @@ TOOLKIT is a desktop application built with Python and PySide6, designed to prov
 Clone the repository:
 
 ```bash
-git clone https://github.com/YOUR-USERNAME/TOOLKIT.git
+git clone https://github.com/assassiny77-hub/TOOLKIT.git
 cd TOOLKIT
 ```
 
