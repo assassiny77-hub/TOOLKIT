@@ -58,3 +58,12 @@ TOOLKIT is an actively developed personal open-source project. New features, imp
 ## License
 
 This project is licensed under the MIT License.
+
+<img width="1275" height="834" alt="image" src="https://github.com/user-attachments/assets/7b6437dd-8c90-45c3-8950-f4fe7f0992e6" />
+<img width="1274" height="832" alt="image" src="https://github.com/user-attachments/assets/ed459123-de28-479e-b017-ade6fcaa1106" />
+<img width="1257" height="821" alt="image" src="https://github.com/user-attachments/assets/d30a6bcf-e1a5-4f3d-acaa-15ce23d648db" />
+
+
+
+
+
