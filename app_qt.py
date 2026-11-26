@@ -1,27 +1,31 @@
-
+import os
 import sys
 import time
+import math
+import ctypes
+import tempfile
 import platform
 import subprocess
 import shutil
+import multiprocessing
 from collections import deque
 from datetime import datetime
 
 import psutil
 
-from PySide6.QtCore import Qt, QTimer, QRectF, QPointF, QProcess
+from PySide6.QtCore import Qt, QTimer, QRectF, QPointF, QProcess, QThread, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QFont
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton,
     QVBoxLayout, QHBoxLayout, QStackedWidget, QProgressBar, QDialog,
     QPlainTextEdit, QMessageBox, QGridLayout, QSizePolicy, QTableWidget,
     QTableWidgetItem, QHeaderView, QAbstractItemView, QLineEdit,
-    QScrollArea
+    QScrollArea, QCheckBox
 )
 
 
 APP_NAME = "TOOLKIT"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
 
 
 # ============================================================
@@ -67,6 +71,205 @@ def safe_percent(value):
         return max(0, min(100, float(value)))
     except (TypeError, ValueError):
         return 0
+
+
+def _cpu_burn_task(iterations):
+    """Helper function for multiprocessing CPU benchmark."""
+    acc = 0.0
+    for i in range(1, iterations):
+        acc += math.sqrt(i) * math.sin(i)
+    return acc
+
+
+# ============================================================
+# BACKGROUND WORKERS (CLEANER & BENCHMARK)
+# ============================================================
+
+class CleanerWorker(QThread):
+    progress = Signal(str)
+    finished_scan = Signal(dict)
+    finished_clean = Signal(int, int)
+
+    def __init__(self, mode="scan", targets=None):
+        super().__init__()
+        self.mode = mode
+        self.targets = targets or {}
+
+    def get_target_paths(self):
+        paths = {
+            "user_temp": [tempfile.gettempdir()],
+            "win_temp": [os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "Temp")],
+            "prefetch": [os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "Prefetch")]
+        }
+        return paths
+
+    def scan_directory(self, folder):
+        total_size = 0
+        file_count = 0
+        if not os.path.exists(folder):
+            return 0, 0
+
+        for root, dirs, files in os.walk(folder):
+            for f in files:
+                fp = os.path.join(root, f)
+                try:
+                    total_size += os.path.getsize(fp)
+                    file_count += 1
+                except OSError:
+                    pass
+        return total_size, file_count
+
+    def clean_directory(self, folder):
+        freed_bytes = 0
+        deleted_files = 0
+        if not os.path.exists(folder):
+            return 0, 0
+
+        for item in os.listdir(folder):
+            item_path = os.path.join(folder, item)
+            try:
+                if os.path.isfile(item_path) or os.path.islink(item_path):
+                    size = os.path.getsize(item_path)
+                    os.unlink(item_path)
+                    freed_bytes += size
+                    deleted_files += 1
+                elif os.path.isdir(item_path):
+                    dir_size, dir_files = self.scan_directory(item_path)
+                    shutil.rmtree(item_path, ignore_errors=False)
+                    freed_bytes += dir_size
+                    deleted_files += dir_files
+            except OSError:
+                # File is currently locked/in use by Windows or another app
+                pass
+        return freed_bytes, deleted_files
+
+    def empty_recycle_bin(self):
+        if platform.system() != "Windows":
+            return
+        try:
+            # SHERB_NOCONFIRMATION (1) | SHERB_NOPROGRESSUI (2) | SHERB_NOSOUND (4) = 7
+            ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, 7)
+        except Exception:
+            pass
+
+    def run(self):
+        paths = self.get_target_paths()
+
+        if self.mode == "scan":
+            results = {}
+            for key, folders in paths.items():
+                self.progress.emit(f"Scanning {key}...")
+                size_sum = 0
+                count_sum = 0
+                for folder in folders:
+                    s, c = self.scan_directory(folder)
+                    size_sum += s
+                    count_sum += c
+                results[key] = (size_sum, count_sum)
+            self.finished_scan.emit(results)
+
+        elif self.mode == "clean":
+            total_freed = 0
+            total_deleted = 0
+
+            for key, enabled in self.targets.items():
+                if not enabled:
+                    continue
+
+                if key == "recycle_bin":
+                    self.progress.emit("Emptying Recycle Bin...")
+                    self.empty_recycle_bin()
+                    continue
+
+                if key in paths:
+                    self.progress.emit(f"Cleaning {key}...")
+                    for folder in paths[key]:
+                        freed, deleted = self.clean_directory(folder)
+                        total_freed += freed
+                        total_deleted += deleted
+
+            self.finished_clean.emit(total_freed, total_deleted)
+
+
+class BenchmarkWorker(QThread):
+    status_update = Signal(str, int)
+    benchmark_finished = Signal(dict)
+
+    def run(self):
+        results = {}
+
+        # 1. CPU Single-Core Test
+        self.status_update.emit("Running CPU Single-Core benchmark...", 15)
+        iterations_single = 3_500_000
+        t0 = time.perf_counter()
+        _cpu_burn_task(iterations_single)
+        t1 = time.perf_counter()
+        single_duration = max(t1 - t0, 0.001)
+        single_score = int((iterations_single / single_duration) / 1500)
+        results["cpu_single"] = single_score
+
+        # 2. CPU Multi-Core Test
+        self.status_update.emit("Running CPU Multi-Core benchmark...", 45)
+        cores = psutil.cpu_count(logical=True) or 2
+        iterations_multi = 3_000_000
+        t0 = time.perf_counter()
+        try:
+            with multiprocessing.Pool(processes=cores) as pool:
+                pool.map(_cpu_burn_task, [iterations_multi] * cores)
+        except Exception:
+            for _ in range(cores):
+                _cpu_burn_task(iterations_multi)
+        t1 = time.perf_counter()
+        multi_duration = max(t1 - t0, 0.001)
+        multi_score = int(((iterations_multi * cores) / multi_duration) / 1500)
+        results["cpu_multi"] = multi_score
+
+        # 3. RAM Bandwidth Test
+        self.status_update.emit("Running RAM speed benchmark...", 70)
+        block_size = 64 * 1024 * 1024  # 64 MB
+        t0 = time.perf_counter()
+        buf_a = bytearray(block_size)
+        buf_b = bytearray(buf_a)
+        del buf_a, buf_b
+        t1 = time.perf_counter()
+        ram_duration = max(t1 - t0, 0.001)
+        ram_mb_s = (64 * 2) / ram_duration
+        results["ram_speed"] = f"{ram_mb_s:.0f} MB/s"
+
+        # 4. Disk Sequential Write/Read Test
+        self.status_update.emit("Running Disk I/O benchmark...", 90)
+        temp_file = os.path.join(tempfile.gettempdir(), "toolkit_bench_tmp.bin")
+        test_data = os.urandom(32 * 1024 * 1024)  # 32 MB
+        try:
+            t0 = time.perf_counter()
+            with open(temp_file, "wb") as f:
+                f.write(test_data)
+                f.flush()
+                os.fsync(f.fileno())
+            t1 = time.perf_counter()
+            write_speed = 32 / max(t1 - t0, 0.001)
+
+            t0 = time.perf_counter()
+            with open(temp_file, "rb") as f:
+                _ = f.read()
+            t1 = time.perf_counter()
+            read_speed = 32 / max(t1 - t0, 0.001)
+
+            results["disk_write"] = f"{write_speed:.0f} MB/s"
+            results["disk_read"] = f"{read_speed:.0f} MB/s"
+        except Exception:
+            results["disk_write"] = "N/A"
+            results["disk_read"] = "N/A"
+        finally:
+            if os.path.exists(temp_file):
+                try:
+                    os.remove(temp_file)
+                except OSError:
+                    pass
+
+        results["total_score"] = int((single_score * 0.4) + (multi_score * 0.6))
+        self.status_update.emit("Benchmark complete!", 100)
+        self.benchmark_finished.emit(results)
 
 
 # ============================================================
@@ -315,6 +518,9 @@ class PCToolkit(QMainWindow):
         self.gpu_available = False
         self.gpu_query_running = False
 
+        self.cleaner_worker = None
+        self.benchmark_worker = None
+
         self.gpu_info = {
             "name": "NVIDIA GPU not detected",
             "usage": None,
@@ -376,6 +582,8 @@ class PCToolkit(QMainWindow):
             ("Hardware", "▦"),
             ("Storage", "▤"),
             ("Processes", "☷"),
+            ("Cleaner", "✦"),
+            ("Benchmark", "⚡"),
             ("Tools", "⚙"),
             ("Settings", "☰"),
             ("About", "ⓘ")
@@ -447,6 +655,8 @@ class PCToolkit(QMainWindow):
         self.add_page("Hardware", self.create_hardware_page())
         self.add_page("Storage", self.create_storage_page())
         self.add_page("Processes", self.create_processes_page())
+        self.add_page("Cleaner", self.create_cleaner_page())
+        self.add_page("Benchmark", self.create_benchmark_page())
         self.add_page("Tools", self.create_tools_page())
         self.add_page("Settings", self.create_settings_page())
         self.add_page("About", self.create_about_page())
@@ -1025,6 +1235,294 @@ class PCToolkit(QMainWindow):
             )
 
     # --------------------------------------------------------
+    # SYSTEM CLEANER
+    # --------------------------------------------------------
+
+    def create_cleaner_page(self):
+        scroll, content, layout = self.make_scroll_page()
+
+        intro = QLabel("Clean temporary system files and free up disk space")
+        intro.setObjectName("Subtitle")
+        layout.addWidget(intro)
+
+        summary_card = StatCard(
+            "RECLAIMABLE SPACE",
+            "0.0 B",
+            "Click 'Scan System' to analyze temporary files"
+        )
+        self.cleaner_summary_card = summary_card
+        layout.addWidget(summary_card)
+
+        options_panel = QFrame()
+        options_panel.setObjectName("Panel")
+        options_layout = QVBoxLayout(options_panel)
+        options_layout.setContentsMargins(18, 16, 18, 16)
+        options_layout.setSpacing(12)
+
+        options_title = QLabel("CLEANUP TARGETS")
+        options_title.setObjectName("SectionTitle")
+        options_layout.addWidget(options_title)
+
+        self.cleaner_checks = {}
+        self.cleaner_size_labels = {}
+
+        targets = [
+            ("user_temp", "User Temporary Files (%TEMP%)", True),
+            ("win_temp", "Windows Temporary Files (C:\\Windows\\Temp)", True),
+            ("prefetch", "Windows Prefetch Cache", False),
+            ("recycle_bin", "Empty Windows Recycle Bin", True)
+        ]
+
+        for key, label_text, default_checked in targets:
+            row = QHBoxLayout()
+            cb = QCheckBox(label_text)
+            cb.setChecked(default_checked)
+            self.cleaner_checks[key] = cb
+
+            size_lbl = QLabel("--" if key != "recycle_bin" else "System Bin")
+            size_lbl.setObjectName("Muted")
+            size_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.cleaner_size_labels[key] = size_lbl
+
+            row.addWidget(cb)
+            row.addStretch()
+            row.addWidget(size_lbl)
+            options_layout.addLayout(row)
+
+        layout.addWidget(options_panel)
+
+        self.cleaner_status_label = QLabel("Ready to scan.")
+        self.cleaner_status_label.setObjectName("Muted")
+        layout.addWidget(self.cleaner_status_label)
+
+        buttons_layout = QHBoxLayout()
+        buttons_layout.setSpacing(12)
+
+        self.scan_btn = QPushButton("Scan System")
+        self.scan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.scan_btn.clicked.connect(self.start_cleaner_scan)
+
+        self.clean_btn = QPushButton("Clean Selected")
+        self.clean_btn.setObjectName("DangerButton")
+        self.clean_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clean_btn.clicked.connect(self.start_cleaner_clean)
+
+        buttons_layout.addWidget(self.scan_btn)
+        buttons_layout.addWidget(self.clean_btn)
+        layout.addLayout(buttons_layout)
+
+        layout.addStretch()
+        return scroll
+
+    def start_cleaner_scan(self):
+        if self.cleaner_worker and self.cleaner_worker.isRunning():
+            return
+
+        self.scan_btn.setEnabled(False)
+        self.clean_btn.setEnabled(False)
+        self.cleaner_status_label.setText("Scanning system folders...")
+
+        self.cleaner_worker = CleanerWorker(mode="scan")
+        self.cleaner_worker.progress.connect(self.cleaner_status_label.setText)
+        self.cleaner_worker.finished_scan.connect(self.on_cleaner_scan_finished)
+        self.cleaner_worker.start()
+
+    def on_cleaner_scan_finished(self, results):
+        self.scan_btn.setEnabled(True)
+        self.clean_btn.setEnabled(True)
+
+        total_bytes = 0
+        total_files = 0
+
+        for key, (size_val, count_val) in results.items():
+            total_bytes += size_val
+            total_files += count_val
+            if key in self.cleaner_size_labels:
+                self.cleaner_size_labels[key].setText(
+                    f"{format_bytes(size_val)} ({count_val} files)"
+                )
+
+        self.cleaner_summary_card.set_value(format_bytes(total_bytes))
+        self.cleaner_summary_card.set_subtitle(
+            f"Found {total_files} temporary files ready for cleanup"
+        )
+        self.cleaner_status_label.setText("Scan completed.")
+        logger.log(f"Cleaner scan finished: {format_bytes(total_bytes)} found.")
+
+    def start_cleaner_clean(self):
+        if self.cleaner_worker and self.cleaner_worker.isRunning():
+            return
+
+        selected_targets = {
+            key: cb.isChecked() for key, cb in self.cleaner_checks.items()
+        }
+
+        if not any(selected_targets.values()):
+            QMessageBox.information(
+                self,
+                "Cleaner",
+                "Please select at least one cleanup target."
+            )
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "Confirm Cleanup",
+            "Are you sure you want to permanently delete the selected temporary files?\n\n"
+            "Files currently in use by Windows will be safely skipped.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        self.scan_btn.setEnabled(False)
+        self.clean_btn.setEnabled(False)
+        self.cleaner_status_label.setText("Cleaning selected items...")
+
+        self.cleaner_worker = CleanerWorker(mode="clean", targets=selected_targets)
+        self.cleaner_worker.progress.connect(self.cleaner_status_label.setText)
+        self.cleaner_worker.finished_clean.connect(self.on_cleaner_clean_finished)
+        self.cleaner_worker.start()
+
+    def on_cleaner_clean_finished(self, freed_bytes, deleted_files):
+        self.scan_btn.setEnabled(True)
+        self.clean_btn.setEnabled(True)
+
+        freed_str = format_bytes(freed_bytes)
+        self.cleaner_summary_card.set_value("0.0 B")
+        self.cleaner_summary_card.set_subtitle(
+            f"Last cleanup freed {freed_str} ({deleted_files} files removed)"
+        )
+        self.cleaner_status_label.setText(
+            f"Cleanup finished! Freed {freed_str}."
+        )
+        logger.log(f"System cleanup finished: Freed {freed_str} ({deleted_files} files).")
+        self.statusBar().showMessage(f"Cleanup complete: {freed_str} freed.", 4000)
+
+        for key in ("user_temp", "win_temp", "prefetch"):
+            if self.cleaner_checks[key].isChecked():
+                self.cleaner_size_labels[key].setText("Cleaned")
+
+    # --------------------------------------------------------
+    # BENCHMARK
+    # --------------------------------------------------------
+
+    def create_benchmark_page(self):
+        scroll, content, layout = self.make_scroll_page()
+
+        intro = QLabel("Test your CPU, memory, and storage performance")
+        intro.setObjectName("Subtitle")
+        layout.addWidget(intro)
+
+        score_panel = QFrame()
+        score_panel.setObjectName("Panel")
+        score_layout = QVBoxLayout(score_panel)
+        score_layout.setContentsMargins(20, 20, 20, 20)
+        score_layout.setSpacing(8)
+
+        score_title = QLabel("OVERALL TOOLKIT SCORE")
+        score_title.setObjectName("CardTitle")
+        score_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.bench_total_score = QLabel("--")
+        self.bench_total_score.setObjectName("LogoLarge")
+        self.bench_total_score.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.bench_status_label = QLabel("Click 'Run Benchmark' to start performance test")
+        self.bench_status_label.setObjectName("Muted")
+        self.bench_status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.bench_progress = QProgressBar()
+        self.bench_progress.setValue(0)
+        self.bench_progress.setTextVisible(False)
+
+        score_layout.addWidget(score_title)
+        score_layout.addWidget(self.bench_total_score)
+        score_layout.addWidget(self.bench_status_label)
+        score_layout.addWidget(self.bench_progress)
+
+        layout.addWidget(score_panel)
+
+        grid = QGridLayout()
+        grid.setSpacing(13)
+
+        self.bench_single_card = StatCard(
+            "CPU SINGLE-CORE", "--", "Single-thread floating point score"
+        )
+        self.bench_multi_card = StatCard(
+            "CPU MULTI-CORE", "--", f"All {psutil.cpu_count(logical=True)} logical threads score"
+        )
+        self.bench_ram_card = StatCard(
+            "MEMORY BANDWIDTH", "--", "RAM copy throughput"
+        )
+        self.bench_disk_card = StatCard(
+            "DISK I/O SPEED", "--", "Sequential Write / Read"
+        )
+
+        bench_cards = [
+            self.bench_single_card,
+            self.bench_multi_card,
+            self.bench_ram_card,
+            self.bench_disk_card
+        ]
+
+        for idx, card in enumerate(bench_cards):
+            grid.addWidget(card, idx // 2, idx % 2)
+
+        layout.addLayout(grid)
+
+        self.run_bench_btn = QPushButton("Run Benchmark")
+        self.run_bench_btn.setMinimumHeight(46)
+        self.run_bench_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.run_bench_btn.clicked.connect(self.start_benchmark)
+
+        layout.addWidget(self.run_bench_btn)
+        layout.addStretch()
+
+        return scroll
+
+    def start_benchmark(self):
+        if self.benchmark_worker and self.benchmark_worker.isRunning():
+            return
+
+        self.run_bench_btn.setEnabled(False)
+        self.bench_total_score.setText("...")
+        self.bench_progress.setValue(5)
+        logger.log("Hardware benchmark started.")
+
+        self.benchmark_worker = BenchmarkWorker()
+        self.benchmark_worker.status_update.connect(self.on_benchmark_progress)
+        self.benchmark_worker.benchmark_finished.connect(self.on_benchmark_finished)
+        self.benchmark_worker.start()
+
+    def on_benchmark_progress(self, message, percent):
+        self.bench_status_label.setText(message)
+        self.bench_progress.setValue(percent)
+
+    def on_benchmark_finished(self, results):
+        self.run_bench_btn.setEnabled(True)
+
+        total = results.get("total_score", 0)
+        single = results.get("cpu_single", 0)
+        multi = results.get("cpu_multi", 0)
+        ram = results.get("ram_speed", "N/A")
+        disk_w = results.get("disk_write", "N/A")
+        disk_r = results.get("disk_read", "N/A")
+
+        self.bench_total_score.setText(f"{total:,} pts")
+        self.bench_single_card.set_value(f"{single:,} pts")
+        self.bench_multi_card.set_value(f"{multi:,} pts")
+        self.bench_ram_card.set_value(ram)
+        self.bench_disk_card.set_value(f"{disk_w} / {disk_r}")
+
+        logger.log(
+            f"Benchmark finished: Total {total} pts (Single: {single}, Multi: {multi}, RAM: {ram})"
+        )
+        self.statusBar().showMessage("Hardware benchmark completed.", 4000)
+
+    # --------------------------------------------------------
     # WINDOWS TOOLS
     # --------------------------------------------------------
 
@@ -1165,7 +1663,8 @@ class PCToolkit(QMainWindow):
             "TOOLKIT allows you to monitor CPU usage, memory usage, "
             "graphics card performance, network activity and storage.\n\n"
             "The application also includes hardware information, "
-            "a process manager and quick access to Windows system tools."
+            "a process manager, system cleaner, hardware benchmark "
+            "and quick access to Windows system tools."
         )
 
         description.setObjectName("AboutText")
@@ -1627,6 +2126,12 @@ class PCToolkit(QMainWindow):
                 background-color: #20324f;
             }
 
+            QPushButton:disabled {
+                background-color: #1c263b;
+                color: #5e6d87;
+                border-color: #26324a;
+            }
+
             #DangerButton {
                 background-color: #6d303b;
                 border-color: #934553;
@@ -1634,6 +2139,25 @@ class PCToolkit(QMainWindow):
 
             #DangerButton:hover {
                 background-color: #8b3948;
+            }
+
+            QCheckBox {
+                color: #edf2ff;
+                spacing: 10px;
+                background: transparent;
+            }
+
+            QCheckBox::indicator {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                border: 1px solid #3b527a;
+                background-color: #101522;
+            }
+
+            QCheckBox::indicator:checked {
+                background-color: #4f8cff;
+                border-color: #78a8ff;
             }
 
             QProgressBar {
@@ -1715,6 +2239,7 @@ class PCToolkit(QMainWindow):
 # ============================================================
 
 def main():
+    multiprocessing.freeze_support()
     app = QApplication(sys.argv)
 
     app.setApplicationName(APP_NAME)
