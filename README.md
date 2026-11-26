@@ -6,15 +6,17 @@ TOOLKIT is a desktop application built with Python and PySide6, designed to prov
 
 ## Features
 
+- ## Features
 - **Dashboard** – Live CPU and RAM usage, network traffic, disk usage and system uptime.
 - **Performance** – Detailed CPU, memory and NVIDIA GPU monitoring.
 - **Hardware** – System, processor and memory information.
 - **Storage** – Disk and partition usage overview.
 - **Process Manager** – View running processes, monitor RAM usage and terminate selected processes.
+- **Cleaner** – Scan and safely remove temporary system files (`%TEMP%`, Windows Temp, Prefetch) and empty the Recycle Bin.
+- **Benchmark** – Test CPU (Single-Core & Multi-Core), RAM bandwidth, and Disk I/O performance with an overall score.
 - **Windows Tools** – Quick access to Task Manager, Device Manager, Disk Management and other system utilities.
 - **Logs** – Application activity and error logging.
 - **Dark UI** – Modern dark interface built with PySide6.
-
 ## Requirements
 
 - Windows 10 or Windows 11
